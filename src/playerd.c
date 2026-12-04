@@ -2,6 +2,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fb.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -10,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/reboot.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -52,6 +56,7 @@ static int boot_tries;
 static int boot_alive;
 static int reblank_in;
 static int overlay_left;
+static int ip_wait;
 static volatile sig_atomic_t player_pid;
 static char audio_note[48] = "off";
 static int fb_hidden;
@@ -140,6 +145,307 @@ static void fb_blank(int blank)
         write(fd, "0\n", 2);
     close(fd);
     fb_hidden = blank;
+}
+
+/* 8x8 glyphs, high bit on the left. 0-9 then a dot. */
+static const unsigned char ip_glyph[11][8] = {
+    {0x3c, 0x66, 0x6e, 0x76, 0x66, 0x66, 0x3c, 0x00},
+    {0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7e, 0x00},
+    {0x3c, 0x66, 0x06, 0x0c, 0x30, 0x60, 0x7e, 0x00},
+    {0x3c, 0x66, 0x06, 0x1c, 0x06, 0x66, 0x3c, 0x00},
+    {0x0c, 0x1c, 0x3c, 0x6c, 0x7e, 0x0c, 0x1e, 0x00},
+    {0x7e, 0x60, 0x7c, 0x06, 0x06, 0x66, 0x3c, 0x00},
+    {0x3c, 0x66, 0x60, 0x7c, 0x66, 0x66, 0x3c, 0x00},
+    {0x7e, 0x66, 0x0c, 0x18, 0x18, 0x18, 0x18, 0x00},
+    {0x3c, 0x66, 0x66, 0x3c, 0x66, 0x66, 0x3c, 0x00},
+    {0x3c, 0x66, 0x66, 0x3e, 0x06, 0x66, 0x3c, 0x00},
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00}
+};
+
+static int link_local(uint32_t addr)
+{
+    return (ntohl(addr) >> 16) == 0xa9fe;
+}
+
+static int usable_addr(uint32_t addr)
+{
+    if (addr == 0 || (ntohl(addr) >> 24) == 127)
+        return 0;
+    return !link_local(addr);
+}
+
+/* Axis leaves 192.168.0.90 configured beside the address that was set. */
+static int factory_addr(uint32_t addr)
+{
+    return ntohl(addr) == 0xc0a8005au;
+}
+
+/* Read every second until a real address exists. The factory address is
+ * present from the first moment and must not be stored. Once another
+ * address is seen it is kept, so a later 169.254 address cannot replace it.
+ * A unit that really uses only the factory address is shown after 10 reads. */
+static int local_ip(char *dst, size_t n)
+{
+    static char kept[INET_ADDRSTRLEN];
+    static int looks;
+    struct sockaddr_in *sin;
+    uint32_t chosen = 0;
+    uint32_t factory = 0;
+    uint32_t addrs[8];
+    int count = 0;
+    int s;
+    int remain;
+    char buf[1024];
+    struct ifconf ifc;
+    struct ifreq *item;
+
+    if (kept[0]) {
+        snprintf(dst, n, "%s", kept);
+        return 0;
+    }
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0)
+        return -1;
+    memset(&ifc, 0, sizeof ifc);
+    ifc.ifc_len = (int)sizeof buf;
+    ifc.ifc_buf = buf;
+    if (ioctl(s, SIOCGIFCONF, &ifc) == 0) {
+        remain = ifc.ifc_len;
+        item = ifc.ifc_req;
+        while (remain >= (int)sizeof *item && count < 8) {
+            sin = (struct sockaddr_in *)&item->ifr_addr;
+            item++;
+            remain -= (int)sizeof *item;
+            if (sin->sin_family != AF_INET || !usable_addr(sin->sin_addr.s_addr))
+                continue;
+            if (factory_addr(sin->sin_addr.s_addr))
+                factory = sin->sin_addr.s_addr;
+            else
+                addrs[count++] = sin->sin_addr.s_addr;
+        }
+    }
+    close(s);
+    looks++;
+    if (count > 0)
+        chosen = addrs[0];
+    else if (factory && looks >= 10)
+        chosen = factory;
+    if (!chosen || !inet_ntop(AF_INET, &chosen, dst, (socklen_t)n))
+        return -1;
+    snprintf(kept, sizeof kept, "%s", dst);
+    return 0;
+}
+
+static void fb_pixel(uint8_t *mem, size_t memlen,
+    const struct fb_fix_screeninfo *fi, const struct fb_var_screeninfo *vi,
+    int x, int y, unsigned rgb)
+{
+    unsigned bpp = vi->bits_per_pixel;
+    unsigned rl;
+    unsigned gl;
+    unsigned bl;
+    unsigned ro;
+    unsigned go;
+    unsigned bo;
+    unsigned c;
+    size_t off;
+
+    if (x < 0 || y < 0)
+        return;
+    if ((unsigned)x >= vi->xres || (unsigned)y >= vi->yres)
+        return;
+    if (bpp == 15)
+        bpp = 16;
+    if (bpp != 16 && bpp != 32)
+        return;
+    rl = vi->red.length ? vi->red.length : (bpp == 32 ? 8 : 5);
+    gl = vi->green.length ? vi->green.length : (bpp == 32 ? 8 : 6);
+    bl = vi->blue.length ? vi->blue.length : 5;
+    ro = vi->red.length ? vi->red.offset : (bpp == 32 ? 16 : 11);
+    go = vi->green.length ? vi->green.offset : (bpp == 32 ? 8 : 5);
+    bo = vi->blue.length ? vi->blue.offset : 0;
+    if (rl > 8 || gl > 8 || bl > 8)
+        return;
+    c = (((rgb >> 16) & 0xff) >> (8 - rl)) << ro;
+    c |= (((rgb >> 8) & 0xff) >> (8 - gl)) << go;
+    c |= ((rgb & 0xff) >> (8 - bl)) << bo;
+    if (vi->transp.length && vi->transp.length < 16)
+        c |= ((1u << vi->transp.length) - 1u) << vi->transp.offset;
+    y += (int)vi->yoffset;
+    x += (int)vi->xoffset;
+    if (x < 0 || y < 0)
+        return;
+    off = (size_t)y * fi->line_length + (size_t)x * (bpp / 8);
+    if (off + bpp / 8 > memlen)
+        return;
+    if (bpp == 16) {
+        uint16_t w = (uint16_t)c;
+        memcpy(mem + off, &w, 2);
+    } else {
+        uint32_t w = c;
+        memcpy(mem + off, &w, 4);
+    }
+}
+
+/* fb2 is the blend mask when it is a 4-bit attribute window. Zero shows
+ * the video. 7 shows the text layer. Returns 1 when that mask is in use. */
+static int attr_text(int x, int y, int w, int h, unsigned screen_w, unsigned screen_h)
+{
+    struct fb_fix_screeninfo fi;
+    struct fb_var_screeninfo vi;
+    uint8_t *mem;
+    int fd;
+    int row;
+    int blankfd;
+    unsigned yy;
+
+    fd = open("/dev/fb2", O_RDWR);
+    if (fd < 0)
+        return 0;
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &fi) != 0 ||
+        ioctl(fd, FBIOGET_VSCREENINFO, &vi) != 0 ||
+        vi.bits_per_pixel != 4 || fi.line_length == 0 ||
+        vi.xres + 32 < screen_w || vi.yres + 32 < screen_h) {
+        close(fd);
+        return 0;
+    }
+    mem = mmap(NULL, fi.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        close(fd);
+        return 0;
+    }
+    for (yy = 0; yy < vi.yres && yy < 4096; yy++) {
+        size_t off = ((size_t)yy + vi.yoffset) * fi.line_length;
+        size_t width = (size_t)vi.xres / 2;
+
+        if (off >= fi.smem_len)
+            break;
+        if (off + width > fi.smem_len)
+            width = fi.smem_len - off;
+        memset(mem + off, 0, width);
+    }
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
+    for (row = y; row < y + h && row < (int)vi.yres; row++) {
+        int col;
+
+        for (col = x; col < x + w && col < (int)vi.xres; col++) {
+            size_t off = ((size_t)row + vi.yoffset) * fi.line_length + (size_t)col / 2;
+            unsigned char bit;
+
+            if (off >= fi.smem_len)
+                continue;
+            bit = (col & 1) ? 0xf0 : 0x0f;
+            mem[off] = (unsigned char)((mem[off] & (unsigned char)~bit) | (unsigned char)((col & 1) ? 0x70 : 0x07));
+        }
+    }
+    munmap(mem, fi.smem_len);
+    close(fd);
+    blankfd = open("/sys/class/graphics/fb2/blank", O_WRONLY);
+    if (blankfd >= 0) {
+        write(blankfd, "0\n", 2);
+        close(blankfd);
+    }
+    return 1;
+}
+
+/* Draw the decoder address on the text layer. The layer covers the video,
+ * so once the picture is playing it is hidden unless the blend mask can
+ * keep only the address visible. */
+static void show_ip(void)
+{
+    static int logged;
+    char ip[INET_ADDRSTRLEN];
+    struct fb_fix_screeninfo fi;
+    struct fb_var_screeninfo vi;
+    uint8_t *mem;
+    int fd;
+    int scale = 4;
+    int x0 = 24;
+    int y0 = 24;
+    int n;
+    int i;
+    int gw;
+    int gh;
+    int over_video;
+
+    if (local_ip(ip, sizeof ip) != 0) {
+        if (player_pid > 0)
+            fb_blank(1);
+        return;
+    }
+    fd = open("/dev/fb0", O_RDWR);
+    if (fd < 0)
+        return;
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &fi) != 0 ||
+        ioctl(fd, FBIOGET_VSCREENINFO, &vi) != 0 ||
+        fi.smem_len == 0) {
+        close(fd);
+        return;
+    }
+    if (!logged) {
+        fprintf(stderr, "fb0 %ux%u %u bpp\n", vi.xres, vi.yres, vi.bits_per_pixel);
+        logged = 1;
+    }
+    if (vi.bits_per_pixel != 15 && vi.bits_per_pixel != 16 && vi.bits_per_pixel != 32) {
+        close(fd);
+        return;
+    }
+    mem = mmap(NULL, fi.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+    n = (int)strlen(ip);
+    /* Clear a full address width, so a shorter address erases the previous one. */
+    gw = 15 * (8 * scale + scale) + 16;
+    gh = 8 * scale + 16;
+    over_video = player_pid > 0;
+    if (over_video && !attr_text(x0 - 8, y0 - 8, gw, gh, vi.xres, vi.yres)) {
+        /* The text layer is opaque. Hide it so the picture is not black. */
+        munmap(mem, fi.smem_len);
+        close(fd);
+        fb_blank(1);
+        return;
+    }
+    fb_blank(0);
+    for (i = 0; i < gh; i++) {
+        int x;
+        for (x = 0; x < gw; x++)
+            fb_pixel(mem, fi.smem_len, &fi, &vi, x0 - 8 + x, y0 - 8 + i, 0x001830);
+    }
+    for (i = 0; i < n; i++) {
+        int g;
+        int row;
+        const unsigned char *bits;
+
+        if (ip[i] >= '0' && ip[i] <= '9')
+            g = ip[i] - '0';
+        else if (ip[i] == '.')
+            g = 10;
+        else
+            continue;
+        bits = ip_glyph[g];
+        for (row = 0; row < 8; row++) {
+            int col;
+            for (col = 0; col < 8; col++) {
+                int sy;
+                int sx;
+                unsigned rgb = (bits[row] & (0x80 >> col)) ? 0xffffff : 0x001830;
+                for (sy = 0; sy < scale; sy++) {
+                    for (sx = 0; sx < scale; sx++) {
+                        fb_pixel(mem, fi.smem_len, &fi, &vi,
+                            x0 + i * (8 * scale + scale) + col * scale + sx,
+                            y0 + row * scale + sy, rgb);
+                    }
+                }
+            }
+        }
+    }
+    munmap(mem, fi.smem_len);
+    close(fd);
 }
 
 static int hex_nibble(int c)
@@ -943,7 +1249,7 @@ static const char *ci_find(const char *hay, const char *needle)
     return NULL;
 }
 
-static int describe_audio(int *bitrate)
+static int __attribute__((unused)) describe_audio(int *bitrate)
 {
     char host[64];
     char path[URL_MAX];
@@ -1069,13 +1375,10 @@ static int start_player(void)
     pid_t pid;
     char location[URL_MAX + 16];
     char gst_path[512];
-    char ratearg[32];
     char *argv[48];
     char *envp[4];
     int logfd;
     int argn;
-    int kind;
-    int bitrate;
     int with_audio;
 
     sync_active();
@@ -1092,25 +1395,13 @@ static int start_player(void)
         return -1;
     }
     snprintf(location, sizeof location, "location=%s", url);
-    kind = AUD_NONE;
-    bitrate = 32000;
-    if (play_audio) {
-        kind = describe_audio(&bitrate);
-        if (kind == AUD_NONE)
-            set_audio_note("no sound in this stream");
-        else if (kind == AUD_OTHER || kind == AUD_FAIL)
-            set_audio_note("sound format not supported");
-        else
-            set_audio_note("on");
-        if (kind == AUD_FAIL || kind == AUD_OTHER)
-            kind = AUD_NONE;
-    } else {
-        set_audio_note("off");
-    }
-    with_audio = kind == AUD_AAC || kind == AUD_LATM || kind == AUD_G726 || kind == AUD_PCMU;
-    snprintf(ratearg, sizeof ratearg, "bitrate=%d", bitrate);
-    /* The Axis address stays on fb0 for the first 30 seconds after boot.
-     * The picture on fb1 shows through around it. */
+    /* AAC from the camera, in this same pipeline. A second player opens the
+     * DSP on its own and clears the picture to green. The two caps filters
+     * are required: without them rtpmp4gdepay does not link to TIAuddec1. */
+    with_audio = play_audio ? 1 : 0;
+    set_audio_note(with_audio ? "on" : "off");
+    /* The address drawn on fb0 stays up for the first 60 seconds.
+     * Around that bar the picture on fb1 shows through. */
     if (overlay_left <= 0)
         fb_blank(1);
     pid = fork();
@@ -1161,25 +1452,13 @@ static int start_player(void)
         if (with_audio) {
             argv[argn++] = "src.";
             argv[argn++] = "!";
-            argv[argn++] = "application/x-rtp,media=audio";
+            argv[argn++] = "application/x-rtp,media=audio,encoding-name=MPEG4-GENERIC";
             argv[argn++] = "!";
-            if (kind == AUD_LATM)
-                argv[argn++] = "rtpmp4adepay";
-            else if (kind == AUD_G726)
-                argv[argn++] = "rtpg726depay";
-            else if (kind == AUD_PCMU)
-                argv[argn++] = "rtppcmudepay";
-            else
-                argv[argn++] = "rtpmp4gdepay";
+            argv[argn++] = "rtpmp4gdepay";
             argv[argn++] = "!";
-            if (kind == AUD_G726) {
-                argv[argn++] = "g72xdec";
-                argv[argn++] = ratearg;
-            } else if (kind == AUD_PCMU) {
-                argv[argn++] = "mulawdec";
-            } else {
-                argv[argn++] = "TIAuddec1";
-            }
+            argv[argn++] = "audio/mpeg,mpegversion=4";
+            argv[argn++] = "!";
+            argv[argn++] = "TIAuddec1";
             argv[argn++] = "!";
             argv[argn++] = "queue2";
             argv[argn++] = "max-size-buffers=8";
@@ -1215,7 +1494,10 @@ static void boot_cancel(void)
 
 static void boot_tick(void)
 {
-    if (overlay_left > 0) {
+    if (ip_wait > 0) {
+        ip_wait--;
+    } else if (overlay_left > 0) {
+        show_ip();
         overlay_left--;
         if (overlay_left == 0) {
             fb_blank(1);
@@ -1406,9 +1688,10 @@ static void render_help_block(struct outbuf *b)
         "<p>Each camera has its own fullscreen choice. Fullscreen stretches the picture onto the 720p output "
         "already set in the Axis display page. The first start after a reboot can do that. "
         "Starting the same stream again leaves a still picture, so the page asks for a reboot.</p>"
-        "<p>For 30 seconds after a restart the decoder address stays on screen, also over the picture. "
+        "<p>For 60 seconds after a restart this page draws the decoder address on the picture. "
         "Then it is removed.</p>"
-        "<p>The picture is on the DVI output. The 3.5 mm socket does not play sound yet. Leave sound off.</p>"
+        "<p>The picture is on the DVI output. Play sound sends AAC from the camera to the 3.5 mm socket. "
+        "Leave it off for a silent picture.</p>"
         "<p>The round button chooses the camera that plays. Click a name to change that camera. "
         "From another computer: curl -d \"id=1\" -d \"password=...\" http://this-decoder:8080/switch</p>"
         "</div></details>");
@@ -1419,7 +1702,7 @@ static void render_notice(struct outbuf *b, int notice)
     if (notice == 2) {
         bappend(b,
             "<div class=\"modal\"><div class=\"dialog\"><h2>Reboot to change the sound</h2>"
-            "<p>The sound choice is saved. On this decoder the picture turns green if sound starts beside it. "
+            "<p>The sound choice is saved. Starting the picture again in this same boot leaves it still or green. "
             "A reboot starts the picture and the sound together.</p>"
             "<p class=\"note\">Until the reboot the current picture stays as it is. "
             "If it is already green, the power switch clears it when a reboot from this page does not.</p>"
@@ -1462,7 +1745,7 @@ static void render_main(int edit, int notice)
         "Start the selected stream when the decoder turns on</label>"
         "<label class=\"choice\"><input name=\"audio\" type=\"checkbox\" value=\"1\"%s> "
         "Play sound from the 3.5 mm output</label>"
-        "<p class=\"note\">Sound from the 3.5 mm socket does not work yet. Leave this off.</p>"
+        "<p class=\"note\">AAC from the camera plays on the 3.5 mm socket. Leave this off for picture only.</p>"
         "<div class=\"actions\"><button type=\"submit\">Save playback</button></div></form></section>",
         autostart ? " checked" : "", play_audio ? " checked" : "");
 
@@ -2013,11 +2296,15 @@ int main(int argc, char **argv)
     if (listen(srv, 4) != 0)
         return 1;
     fprintf(stderr, "p7701-player listening on port %d\n", listen_port);
-    if (background)
-        overlay_left = 30;
+    if (background) {
+        overlay_left = 60;
+        ip_wait = 8;
+    }
     if (autostart && url_set) {
-        boot_wait = 20;
-        boot_tries = 3;
+        /* One start, after the display is ready. A second start in the
+         * same boot leaves the picture green until the next reboot. */
+        boot_wait = 45;
+        boot_tries = 1;
         set_status("starting soon");
     }
 

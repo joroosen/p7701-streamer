@@ -23,7 +23,7 @@ The stream must be H.264 Baseline, without CABAC, around 640 by 480. One camera 
 
 ## What does not work yet
 
-Sound does not work. The 3.5 mm socket stays quiet. Leave **Play sound from the 3.5 mm output** off. Turning it on can turn the picture green.
+///
 
 Other limits:
 
